@@ -1,0 +1,11 @@
+node_modules/
+dist/
+__pycache__/
+*.pyc
+.venv/
+api/data/app.db
+api/data/files/
+web/public/ref/
+.env
+.env.*
+*.log
