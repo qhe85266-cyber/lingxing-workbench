@@ -1,0 +1,6 @@
+services:
+  - type: web
+    name: lingxing-workbench
+    runtime: docker
+    plan: free
+    healthCheckPath: /v1/health
