@@ -1,5 +1,8 @@
 web/node_modules
 web/dist
 api/data
+api/.venv
+**/.env
+**/.env.*
 .git
 **/__pycache__

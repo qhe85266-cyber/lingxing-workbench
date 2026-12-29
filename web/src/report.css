@@ -1,0 +1,87 @@
+.report-page, .report-guide {
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.report-page .stat, .report-task b {
+  font-variant-numeric: tabular-nums;
+}
+
+.report-page .plain-card p {
+  color: #665e56;
+  margin: 6px 0;
+}
+
+.report-page .report-list, .report-page .report-project {
+  margin-top: 16px;
+}
+
+.report-task {
+  border-top: 1px solid var(--line);
+}
+
+.report-task summary {
+  cursor: pointer;
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 12px 0;
+}
+
+.report-task summary::before {
+  content: "›";
+  transition: transform 120ms;
+}
+
+.report-task[open] summary::before {
+  transform: rotate(90deg);
+}
+
+.report-task summary span:first-child {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+
+.report-status {
+  color: #665e56;
+  font-size: 13px;
+}
+
+.report-page .report-task .status-wait {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.report-task .row-actions {
+  justify-content: flex-end;
+  margin-bottom: 14px;
+}
+
+.report-diff {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+  padding: 14px;
+  background: var(--card);
+  border-radius: 12px;
+  margin-bottom: 12px;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.report-guide ol {
+  padding-left: 22px;
+}
+
+.report-guide li {
+  margin-bottom: 12px;
+}
+
+@media (max-width: 1100px) {
+  .report-page .stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .report-page .split, .report-diff {
+    grid-template-columns: 1fr;
+  }
+}

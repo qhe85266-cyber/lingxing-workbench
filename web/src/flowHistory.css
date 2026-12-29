@@ -1,0 +1,105 @@
+.lx-answer.lx-edit-receipt {
+  width: min(420px, calc(100% - 38px));
+  background: #f1ede8;
+  border: 1px solid #e6dfd5;
+  padding: 12px;
+}
+
+.lx-receipt-comparison {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 9px;
+}
+
+.lx-receipt-comparison > :only-child {
+  grid-column: 1 / -1;
+}
+
+.lx-receipt-copy > div {
+  padding: 8px 10px;
+  background: var(--lx-paper);
+  border: 1px solid #e2dace;
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+
+.lx-receipt-copy small {
+  display: block;
+  margin-bottom: 3px;
+  font-weight: 600;
+}
+
+.lx-receipt-copy p {
+  font-size: 13px;
+}
+
+.lx-receipt-copy .lx-receipt-after {
+  border-color: #ccded2;
+  background: #f4faf6;
+}
+
+.lx-receipt-evidence {
+  margin-top: 8px;
+  color: var(--lx-sub);
+  font-size: 12px;
+}
+
+.lx-receipt-evidence dl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 12px;
+  margin-top: 3px;
+}
+
+.lx-receipt-evidence dl > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 6px;
+}
+
+.lx-receipt-evidence dd {
+  color: var(--ink);
+}
+
+.lx-receipt-scenes figcaption {
+  display: grid;
+  gap: 1px;
+  margin-bottom: 5px;
+  color: var(--lx-sub);
+  font-size: 12px;
+}
+
+.lx-receipt-scenes figcaption b {
+  color: var(--ink);
+}
+
+.lx-receipt-scenes a, .lx-receipt-scenes img {
+  display: block;
+  border-radius: 8px;
+}
+
+.lx-receipt-scenes a:focus-visible {
+  outline: 2px solid var(--lx-accent);
+  outline-offset: 2px;
+}
+
+.lx-receipt-scenes img {
+  width: 100%;
+  aspect-ratio: 1;
+  object-fit: contain;
+  background: var(--lx-paper);
+  border: 1px solid #e6dfd5;
+}
+
+@container (max-width: 730px) {
+  .lx-answer.lx-edit-receipt {
+    width: min(420px, 100%);
+  }
+}
+
+@container (max-width: 500px) {
+  .lx-receipt-copy {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

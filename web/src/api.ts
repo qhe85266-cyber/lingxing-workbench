@@ -12,6 +12,7 @@ export type Boot = {
   reasons: { id: string; label: string }[];
   sources: { id: string; title: string; sku: string }[];
   roles: { id: string; name: string; title: string }[];
+  product: { sku: string; name: string; facts: Fact[] };
 };
 
 export type TaskBrief = {
@@ -52,6 +53,12 @@ export type Provider = {
 
 export type TaskView = {
   task: {
+    task_type: string;
+    product_name?: string;
+    source_task_id: string | null;
+    model_override: string | null;
+    cohort: string;
+    submitted_by: string | null;
     id: string;
     title: string;
     status: string;
@@ -70,7 +77,20 @@ export type TaskView = {
   cards: Card[];
   facts: Fact[];
   messages: { id: string; text: string; created_at: number }[];
+  flow_events?: { id: number; name: string; payload: Record<string, unknown>; created_at: number }[];
   pending_facts: number;
+  usages: Usage[];
+  blocking_issues: { type: string; text: string; suggest: string; target?: string }[];
+};
+
+export type Usage = { node: string; tier: string; cost: number; retry_index: number; escalated: boolean };
+
+export type SceneOption = { variant: number; label: string; url: string };
+
+export type SceneOptions = {
+  card_id: string;
+  current_variant: number;
+  options: SceneOption[];
 };
 
 export type Card = {
@@ -123,14 +143,38 @@ async function call<T>(path: string, options: RequestInit = {}): Promise<T> {
   return res.json();
 }
 
+export type EnterpriseDocument = { id: string; version: string; title: string; section: string; body: string };
+export type EnterpriseResult = {
+  answer: string; metric?: "orders" | "flows"; day?: string;
+  chart?: { day: string; state: string; orders: number | null; flows: number | null; value: number | null }[];
+  details?: { refund_id: string; order_id: string; success_at: string }[] | null;
+  citations?: EnterpriseDocument[];
+  query?: { sql: string; params: string[]; previous_params: string[]; detail_sql: string | null };
+  watermark?: string; definition?: string; clarify?: string[];
+};
+export type EnterpriseView = {
+  conversation: { id: string; owner: string; store: string; title: string; linked_task: string | null };
+  clock: string;
+  messages: { id: string; speaker: string; text: string; payload: EnterpriseResult; created_at: number }[];
+};
+
 export const api = {
+  enterpriseRoute: (text: string) => call<{ route: "product" | "enterprise" | "clarify" }>(`/v1/enterprise/route?text=${encodeURIComponent(text)}`),
+  enterpriseList: () => call<{ conversations: { id: string; title: string; linked_task: string | null }[] }>("/v1/enterprise/conversations"),
+  enterpriseCreate: (text: string, linked_task?: string) => call<EnterpriseView>("/v1/enterprise/conversations", { method: "POST", body: JSON.stringify({ text, linked_task }) }),
+  enterpriseView: (id: string) => call<EnterpriseView>(`/v1/enterprise/conversations/${id}`),
+  enterpriseAsk: (id: string, text: string) => call<EnterpriseView>(`/v1/enterprise/conversations/${id}/messages`, { method: "POST", body: JSON.stringify({ text }) }),
+  enterpriseSource: (doc: EnterpriseDocument) => call<EnterpriseDocument>(`/v1/enterprise/sources/${encodeURIComponent(doc.id)}/${encodeURIComponent(doc.version)}/${encodeURIComponent(doc.section)}`),
   boot: () => call<Boot>("/v1/bootstrap"),
   tasks: () => call<{ tasks: TaskBrief[] }>("/v1/tasks"),
   createTask: (body: unknown) => call<TaskView>("/v1/tasks", { method: "POST", body: JSON.stringify(body) }),
   task: (id: string) => call<TaskView>(`/v1/tasks/${id}`),
-  confirm: (id: string, name: string, choice: string, value = "") =>
-    call<TaskView>(`/v1/tasks/${id}/facts/${name}/confirm`, { method: "POST", body: JSON.stringify({ choice, value }) }),
+  confirm: (id: string, name: string, choice: string, value = "", message?: string) =>
+    call<TaskView>(`/v1/tasks/${id}/facts/${name}/confirm`, { method: "POST", body: JSON.stringify({ choice, value, message }) }),
   generate: (id: string) => call<TaskView>(`/v1/tasks/${id}/generate`, { method: "POST" }),
+  retry: (id: string) => call<TaskView>(`/v1/tasks/${id}/retry`, { method: "POST" }),
+  sceneOptions: (id: string, cardId: string, signal: AbortSignal) =>
+    call<SceneOptions>(`/v1/tasks/${id}/scene-options?card_id=${encodeURIComponent(cardId)}`, { signal }),
   partial: (id: string, body: unknown) => call<TaskView>(`/v1/tasks/${id}/partial`, { method: "POST", body: JSON.stringify(body) }),
   submit: (id: string) => call<TaskView>(`/v1/tasks/${id}/review/submit`, { method: "POST" }),
   back: (id: string) => call<TaskView>(`/v1/tasks/${id}/back`, { method: "POST" }),
@@ -149,6 +193,28 @@ export const api = {
 };
 
 export type Report = {
+  session: {
+    generated: number;
+    qualified: number;
+    first_pass_count: number;
+    pending: number;
+    first_pass_rate: number | null;
+    total_cost: number;
+    cost_per_qualified: number | null;
+    retry_count: number;
+    tasks: {
+      id: string;
+      title: string;
+      sku: string;
+      status_label: string;
+      first_pass: boolean | null;
+      initial: string;
+      latest: string;
+      rejections: string[];
+      cost: number;
+      calls: Usage[];
+    }[];
+  };
   sets: number;
   avg_minutes: number;
   baseline_minutes: number;

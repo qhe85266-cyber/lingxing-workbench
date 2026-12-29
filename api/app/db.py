@@ -7,11 +7,14 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 from app.content import (
     EXPERTS,
-    FACTS,
+    CHARGER_SKU,
+    CHARGER_NAME,
+    product_facts,
     KNOWLEDGE,
     PILOT_PRODUCTS,
     US_BULLETS,
@@ -40,13 +43,26 @@ def connect() -> sqlite3.Connection:
             _CON = sqlite3.connect(_path(), check_same_thread=False)
             _CON.row_factory = sqlite3.Row
         if not _READY:
-            _READY = True
             _create(_CON)
+            _READY = True
         return _CON
 
 
 def init():
     connect()
+
+
+@contextmanager
+def transaction():
+    """同一个连接供 API 和生成线程使用。嵌套调用加入外层事务。"""
+    with _LOCK:
+        con = connect()
+        if con.in_transaction:
+            yield con
+            return
+        with con:
+            con.execute("begin immediate")
+            yield con
 
 
 def _create(con: sqlite3.Connection):
@@ -177,17 +193,21 @@ def _create(con: sqlite3.Connection):
             );
             """
         )
-        con.commit()
-        n = con.execute("select count(*) c from tasks").fetchone()["c"]
-        if n == 0:
-            _seed(con)
-            con.commit()
+        with con:
+            columns = {row["name"] for row in con.execute("pragma table_info(tasks)")}
+            if "submitted_by" not in columns:
+                con.execute("alter table tasks add column submitted_by text")
+            if not con.execute("select 1 from tasks limit 1").fetchone():
+                _seed(con)
+            _ensure_examples(con)
+            # 本地服务重启后，上一进程中的生成线程已结束。
+            con.execute("update tasks set status='failed', run_lock=null, first_review_eligible=0 where status='generating'")
+            con.execute("update cards set status='superseded' where status='running'")
+            con.execute("update runs set end=? where end is null", (time.time(),))
 
 
 def _seed(con: sqlite3.Connection):
     now = time.time()
-    for kind, rows in (("knowledge", KNOWLEDGE),):
-        pass
     for item in KNOWLEDGE:
         con.execute(
             "insert into knowledge(kind, title, body, published) values (?,?,?,1)",
@@ -265,8 +285,8 @@ def _seed(con: sqlite3.Connection):
             (tid, "archive", "medium", costs[i], 0, 0, now),
         )
         payload = {
-            "title": US_TITLE if site == "amazon_us" else "岚川 Powerbank，已按德国站术语表改写",
-            "bullets": US_BULLETS if site == "amazon_us" else [],
+            "title": US_TITLE if i == 0 else title,
+            "bullets": US_BULLETS if i == 0 else [],
             "note": "试点归档。这套已经定稿，打开后只能查看。",
             "locked": True,
             "exported": exported,
@@ -285,62 +305,67 @@ def _seed(con: sqlite3.Connection):
                 (tid, "content_export", json.dumps({"channel": "erp" if i % 2 == 0 else "xlsx"}), now),
             )
 
-    # 一条待审核，方便直接切到审核角色看三个决定。
-    rid = "task_review_demo"
-    con.execute(
-        """insert into tasks(id, title, site, sku, product_name, task_type, status, cohort, expert_ids,
-           partial_edit_count, first_review_eligible, template_label, model_cost, created_at)
-           values (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (
-            rid,
-            "US · 岚川 67W 氮化镓",
-            "amazon_us",
-            "VL-GAN67",
-            "67W 氮化镓充电器",
-            "new_listing",
-            "in_review",
-            "demo",
-            json.dumps(["fact", "copy", "design", "review"]),
-            1,
-            1,
-            "客户层 岚川语气 v3",
-            3.1,
-            now - 3600,
-        ),
-    )
-    con.execute(
-        "insert into messages(id, task_id, text, created_at) values (?,?,?,?)",
-        ("m_review", rid, "给 67W 氮化镓充电器做一套美国站 Listing。", now - 3600),
-    )
-    con.execute(
-        "insert into cards(id, task_id, expert_id, type, status, payload, version, created_at) values (?,?,?,?,?,?,?,?)",
-        (
-            "card_review_copy",
-            rid,
-            "copy",
-            "copy",
-            "ready",
-            json.dumps(
-                {"title": "岚川 67W GaN Charger, 3-Port Fast Charging USB-C", "bullets": US_BULLETS, "tier": "medium", "retries": 0, "template": "客户层 岚川语气 v3"},
-                ensure_ascii=False,
-            ),
-            1,
-            now - 3500,
-        ),
-    )
-    con.execute(
-        "insert into cards(id, task_id, expert_id, type, status, payload, version, created_at) values (?,?,?,?,?,?,?,?)",
-        (
-            "card_review_human",
-            rid,
-            "review",
-            "human_review",
-            "ready",
-            json.dumps({"waiting": True}, ensure_ascii=False),
-            1,
-            now - 3400,
-        ),
-    )
+
+def insert_product_facts(con: sqlite3.Connection, task_id: str, sku: str, confirmed: bool = False):
+    for fact in product_facts(sku):
+        if confirmed:
+            fact["acknowledged"] = 1
+            if fact["kind"] == "conflict":
+                fact.update(kind="confirmed", value=fact["spec"])
+        con.execute(
+            """insert into facts(task_id, name, label, kind, erp, spec, value, forbid, acknowledged)
+               values (:task_id, :name, :label, :kind, :erp, :spec, :value, :forbid, :acknowledged)""",
+            {**fact, "task_id": task_id},
+        )
+
+
+def _ensure_examples(con: sqlite3.Connection):
+    """只更新原样保留的旧示例，用户已操作的任务及历史版本原样保留。"""
+    from app.drafts import draft_copy
+
+    for tid, status, suffix in [
+        ("task_review_demo", "in_review", "待审示例"),
+        ("charger_final_demo", "finalized", "定稿示例"),
+    ]:
+        task = con.execute("select * from tasks where id=?", (tid,)).fetchone()
+        if task:
+            if task["sku"] != "VL-GAN67" or task["status"] != "in_review" or task["cohort"] != "demo":
+                continue
+            if con.execute("select 1 from events where task_id=?", (tid,)).fetchone():
+                continue
+            con.execute("delete from messages where task_id=?", (tid,))
+            con.execute("delete from cards where task_id=?", (tid,))
+            con.execute("delete from tasks where id=?", (tid,))
+        timestamp = time.time() - (3600 if status == "in_review" else 7200)
+        title = f"US · {CHARGER_NAME} · {suffix}"
+        template = "Amazon US · 充电器 · 岚川语气"
+        con.execute(
+            """insert into tasks(id, title, site, sku, product_name, task_type, status, cohort, expert_ids,
+               template_label, created_at, submitted_by, finalized_at, first_review_result)
+               values (?,?, 'amazon_us', ?,?, 'new_listing', ?, 'demo', ?, ?, ?, 'chen', ?, ?)""",
+            (tid, title, CHARGER_SKU, CHARGER_NAME, status, dumps(["fact","copy","review"]),
+             template, timestamp, timestamp + 30 if status == "finalized" else None,
+             "pass" if status == "finalized" else None),
+        )
+        insert_product_facts(con, tid, CHARGER_SKU, confirmed=True)
+        con.execute(
+            "insert into messages values(?,?,?,?)",
+            (nid("msg"), tid, "给黑色三口充电器写一套美国站文案，写清楚单口输出的条件。", timestamp),
+        )
+        draft = draft_copy(CHARGER_SKU, "65W", "amazon_us")
+        cards = [
+            ("copy", "copy", {**draft, "tier": "strong", "retries": [], "template": template}),
+            ("review", "auto_review", {"passed": True, "issues": [], "must_check": ["核对功率适用条件"]}),
+            ("review", "human_review", {"waiting": True} if status == "in_review" else {"result": "pass"}),
+        ]
+        if status == "finalized":
+            cards.append(("review", "finalize", {"locked": True, "exports": []}))
+        for i, (expert, kind, payload) in enumerate(cards):
+            con.execute(
+                """insert into cards(id,task_id,expert_id,type,status,payload,version,created_at)
+                   values(?,?,?,?,'ready',?,1,?)""",
+                (nid("card"), tid, expert, kind, dumps(payload), timestamp+i),
+            )
 
 
 def reset():
@@ -372,17 +397,13 @@ def one(sql: str, args: tuple = ()):
 
 
 def run(sql: str, args: tuple = ()):
-    with _LOCK:
-        cur = connect().execute(sql, args)
-        connect().commit()
-        return cur.lastrowid
+    with transaction() as con:
+        return con.execute(sql, args).lastrowid
 
 
 def changed(sql: str, args: tuple = ()) -> int:
-    with _LOCK:
-        cur = connect().execute(sql, args)
-        connect().commit()
-        return cur.rowcount
+    with transaction() as con:
+        return con.execute(sql, args).rowcount
 
 
 def nid(prefix: str) -> str:
@@ -437,16 +458,6 @@ def add_usage(task_id: str, node: str, tier: str, cost: float, retry_index: int,
 
 
 def extra_banned() -> list[str]:
-    rows = q("select body from knowledge where kind='banned' and published=1")
-    words = []
-    for row in rows:
-        for part in row["body"].replace("，", ",").split(","):
-            w = part.strip()
-            if len(w) >= 2 and w.lower() not in {x.lower() for x in __import__("app.content", fromlist=["BANNED_BASE"]).BANNED_BASE}:
-                # 种子禁用词已经在规则里。这里只加后来写进去的词。
-                if w.lower() not in {"best", "#1", "guaranteed", "cheapest", "fda approved"}:
-                    words.append(w)
-    # 用户新增的整段如果就是种子原文，不再重复。额外条目用 title 以「补充」开头。
     extras = q("select body from knowledge where kind='banned' and published=1 and title like '补充%'")
     out = []
     for row in extras:

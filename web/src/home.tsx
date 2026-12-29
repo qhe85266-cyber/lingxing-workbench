@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api } from "./api";
 import { CATALOG } from "./catalog";
-import { emptyDraft, useApp, type Draft } from "./context";
+import { CHARGER_FILES, DEFAULT_SKU, emptyDraft, useApp, type Draft } from "./context";
 import { Face, RedPanda } from "./icons";
 
 const TABS = [
@@ -20,6 +20,8 @@ const TAB_CARDS: Record<string, string[]> = {
 
 export function Home() {
   const { boot, draft, setDraft, go, toast, reload } = useApp();
+  const [sending, setSending] = useState(false);
+  const [clarify, setClarify] = useState(false);
   const [tab, setTab] = useState<string>("ops");
   const [plus, setPlus] = useState(false);
   const [paramsOpen, setParamsOpen] = useState(false);
@@ -40,43 +42,66 @@ export function Home() {
     if (!item) return;
     apply({
       text: item.prompt,
+      enterpriseMode: false,
       experts: item.experts.slice(0, 4),
-      sku: item.taskType === "localize" ? null : "VL-PB10K",
-      files: item.taskType === "localize" ? [] : ["岚川规格书.pdf", "白底参考图.png"],
+      sku: item.taskType === "localize" ? null : DEFAULT_SKU,
+      files: item.taskType === "localize" ? [] : CHARGER_FILES,
       designMode: Boolean(item.design),
       taskType: item.taskType || "new_listing",
       sourceId: item.taskType === "localize" ? boot.sources[0]?.id ?? null : null,
     });
   }
 
-  async function send() {
+  async function send(forceEnterprise = false) {
+    if (sending) return;
     if (!draft.text.trim()) {
       toast("先写一句要交给专家的话，或点下面的卡片");
       return;
     }
-    if (draft.taskType === "localize" && !draft.sourceId) {
-      toast("还没有已定稿的美国站内容，请先做完一套再本地化");
+    let route: "enterprise" | "product" | "clarify";
+    try { route = (await api.enterpriseRoute(draft.text)).route; }
+    catch { toast("暂时无法判断问题类型，请稍后重试"); return; }
+    if (route === "clarify" && !forceEnterprise) { setClarify(true); return; }
+    if (forceEnterprise || draft.enterpriseMode || route === "enterprise") {
+      setSending(true);
+      try {
+        const view = await api.enterpriseCreate(draft.text);
+        setDraft(emptyDraft()); setClarify(false);
+        go(`/e/${view.conversation.id}`);
+        void reload();
+      } catch (error) { toast(error instanceof Error ? error.message : "经营问答暂不可用"); }
+      finally { setSending(false); }
       return;
     }
-    if (draft.taskType !== "localize" && !draft.sku) {
-      apply({ sku: "VL-PB10K", files: ["岚川规格书.pdf", "白底参考图.png"] });
-      toast("已挂上 VL-PB10K，再点一次发送");
+    const localize = draft.taskType === "localize" || /德国站|德语|amazon\.de/i.test(draft.text);
+    const refresh = /老品换图|只换(?:图|背景|场景)|保留文案|换(?:个|成)?.{0,8}背景/.test(draft.text);
+    const kind = localize ? "localize" : refresh ? "refresh_image" : "new_listing";
+    const source = kind === "new_listing" ? null
+      : draft.sourceId || boot.sources.find(s => s.sku === (draft.sku || DEFAULT_SKU))?.id;
+    if (kind !== "new_listing" && !source) {
+      toast("请先定稿这款商品的美国站内容");
       return;
     }
+    const experts = localize ? ["fact", "local", "review"]
+      : draft.designMode && !draft.experts.includes("design") ? [...draft.experts, "design"] : draft.experts;
+    setSending(true);
     try {
       const view = await api.createTask({
         text: draft.text,
-        sku: draft.taskType === "new_listing" ? draft.sku : undefined,
-        task_type: draft.taskType,
-        source_task_id: draft.sourceId,
-        expert_ids: draft.experts,
+        sku: source ? undefined : draft.sku || DEFAULT_SKU,
+        task_type: kind,
+        source_task_id: source,
+        expert_ids: experts,
         model_override: draft.override,
       });
       setDraft(emptyDraft());
-      await reload();
+      toast("");
       go(`/c/${view.task.id}`);
+      void reload().catch(() => toast("任务已创建，侧栏暂未刷新"));
     } catch (error) {
       toast(error instanceof Error ? error.message : "没有创建成功");
+    } finally {
+      setSending(false);
     }
   }
 
@@ -89,6 +114,7 @@ export function Home() {
         </div>
         <div className="composer">
           <ChipRow />
+          {draft.enterpriseMode && <div className="pill">经营问答 · A 店 · 按当前成员权限</div>}
           <textarea
             id="composer"
             value={draft.text}
@@ -96,10 +122,11 @@ export function Home() {
             onChange={(event) => {
               const text = event.target.value;
               setDraft({ ...draft, text });
+              setClarify(false);
               setAt(text.endsWith("@"));
             }}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) send();
+              if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) void send();
             }}
           />
           {at && (
@@ -129,12 +156,12 @@ export function Home() {
               {plus && (
                 <div className="menu">
                   <button type="button" onClick={() => { setPlus(false); setParamsOpen(true); }}>
-                    调取 VL-PB10K 商品参数
+                    调取 {DEFAULT_SKU} 商品参数
                   </button>
-                  <button type="button" onClick={() => apply({ files: [...draft.files, "岚川规格书.pdf"] })}>
+                  <button type="button" onClick={() => apply({ files: [...draft.files, CHARGER_FILES[0]] })}>
                     上传规格书
                   </button>
-                  <button type="button" onClick={() => apply({ files: [...draft.files, "白底参考图.png"] })}>
+                  <button type="button" onClick={() => apply({ files: [...draft.files, CHARGER_FILES[1]] })}>
                     上传白底图
                   </button>
                 </div>
@@ -172,12 +199,16 @@ export function Home() {
               <button className={draft.designMode ? "text-tool on" : "text-tool"} type="button" onClick={() => apply({ designMode: !draft.designMode })}>
                 ✦ 设计模式
               </button>
-              <button className="send" type="button" onClick={send} aria-label="发送">
+              <button className="send" type="button" disabled={sending} onClick={() => void send()} aria-label="发送">
                 ↑
               </button>
             </div>
           </div>
         </div>
+        {clarify && <div className="lx-inline-actions" role="status">你想查退款制度，还是写售后话术？
+          <button className="quiet" onClick={() => void send(true)}>查退款制度</button>
+          <button className="quiet" onClick={() => { setClarify(false); toast("本批仅支持制度与查数，售后话术尚未开放"); }}>写售后话术（暂未开放）</button>
+        </div>}
         <div className="tabs">
           {TABS.map((item) => (
             <button key={item.id} type="button" className={tab === item.id ? "active" : ""} onClick={() => setTab(item.id)}>
@@ -186,13 +217,16 @@ export function Home() {
           ))}
         </div>
         <div className="shortcuts">
+          {tab === "ops" && <button type="button" className="shortcut" onClick={() => { apply({ text: "A 店昨天成功退款多少单？", enterpriseMode: true, sku: null, files: [], experts: [] }); setClarify(false); }}>
+            <img src="/v1/illustrations/charger-office.jpg" alt="" /><span>经营问答 · 制度与查数</span><span className="arrow">›</span>
+          </button>}
           {TAB_CARDS[tab].map((id) => {
             const item = CATALOG.find((expert) => expert.id === id)!;
             const label = tab === "ops" ? HOME_LABEL[id] : item.name;
-            const photo = id === "design" || id === "tiktok-video" ? "/photos/scene.jpg" : "/photos/hero.jpg";
+            const photo = id === "design" || id === "tiktok-video" ? "scene" : id === "tiktok-title" ? "travel" : "hero";
             return (
               <button key={id} type="button" className="shortcut" onClick={() => useCard(id)}>
-                <img src={photo} alt="" />
+                <img src={`/v1/illustrations/charger-${photo}.jpg`} style={{ objectPosition: photo === "hero" ? "center" : "bottom" }} alt="" />
                 <span>{label}</span>
                 <span className="arrow">›</span>
               </button>
@@ -200,29 +234,26 @@ export function Home() {
           })}
         </div>
       </div>
-      {paramsOpen && <SkuParams onClose={() => setParamsOpen(false)} onUse={() => { apply({ sku: "VL-PB10K", files: ["岚川规格书.pdf", "白底参考图.png"] }); setParamsOpen(false); toast("已从领星 ERP 调出 VL-PB10K，发送后去校验单确认功率"); }} />}
+      {paramsOpen && <SkuParams onClose={() => setParamsOpen(false)} onUse={() => {
+        apply({
+          sku: DEFAULT_SKU,
+          files: CHARGER_FILES,
+          text: draft.text || "给这款三口充电器做一套亚马逊美国站 Listing，生成标题、五点、长描述和场景图，核对功率和接口。",
+        });
+        setParamsOpen(false);
+        toast("已调取 " + DEFAULT_SKU + " 的商品资料");
+      }} />}
     </div>
   );
 }
 
-const SKU_PARAMS = [
-  ["品类", "移动电源", "ERP 与规格书一致"],
-  ["容量", "10000mAh", "ERP 与规格书一致"],
-  ["最大输出", "ERP 20W / 规格书 30W", "冲突，要人确认，不能让模型选"],
-  ["重量", "180g", "ERP 与规格书一致"],
-  ["尺寸", "10.2×6.8×1.6cm", "ERP 与规格书一致"],
-  ["接口", "1×USB-C（输入/输出），1×USB-A", "ERP 与规格书一致"],
-  ["材质", "阻燃 PC", "ERP 与规格书一致"],
-  ["认证", "空", "缺失。正文禁止写认证"],
-  ["包装清单", "移动电源×1，C to C 线×1，说明书×1", "ERP 与规格书一致"],
-  ["适用场景", "通勤、出行", "ERP 与规格书一致"],
-];
-
 function SkuParams(props: { onClose: () => void; onUse: () => void }) {
+  const { boot } = useApp();
+  const product = boot.product;
   return (
     <div className="modal-back" role="dialog" aria-label="商品参数" onMouseDown={(event) => { if (event.target === event.currentTarget) props.onClose(); }}>
       <div className="modal" onMouseDown={(event) => event.stopPropagation()}>
-        <h3>VL-PB10K 岚川 10000mAh 移动电源</h3>
+        <h3>{product.sku} · {product.name}</h3>
         <table className="table">
           <thead>
             <tr>
@@ -232,11 +263,11 @@ function SkuParams(props: { onClose: () => void; onUse: () => void }) {
             </tr>
           </thead>
           <tbody>
-            {SKU_PARAMS.map(([label, value, note]) => (
-              <tr key={label} className={note.startsWith("冲突") || note.startsWith("缺失") ? "bad" : ""}>
-                <td>{label}</td>
-                <td>{value}</td>
-                <td>{note}</td>
+            {product.facts.map(fact => (
+              <tr key={fact.name} className={fact.kind === "matched" ? "" : "bad"}>
+                <td>{fact.label}</td>
+                <td>{fact.kind === "conflict" ? `ERP ${fact.erp} / 规格书 ${fact.spec}` : fact.value || "未提供"}</td>
+                <td>{{ conflict: "需核对资料版本", missing: "补充或不提及", matched: "资料一致" }[fact.kind]}</td>
               </tr>
             ))}
           </tbody>

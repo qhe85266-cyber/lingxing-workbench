@@ -105,6 +105,34 @@ FACTS = [
     {"name": "scene", "label": "适用场景", "erp": "通勤、出行", "spec": "通勤、出行", "kind": "matched", "value": "通勤、出行"},
 ]
 
+CHARGER_SKU = "CH-03-BK"
+CHARGER_NAME = "黑色三口充电器"
+CHARGER_FACTS = [
+    {"name": "category", "label": "品类", "kind": "matched", "value": "三口充电器"},
+    {"name": "color", "label": "机身", "kind": "matched", "value": "哑光黑色"},
+    {"name": "ports", "label": "接口", "kind": "matched", "value": "2 × USB-C，1 × USB-A"},
+    {"name": "power", "label": "最高输出", "kind": "conflict", "erp": "45W", "spec": "65W"},
+    {"name": "power_condition", "label": "适用条件", "kind": "matched", "value": "仅 USB-C1 单独使用"},
+    {"name": "shared_power", "label": "多口功率分配", "kind": "missing"},
+    {"name": "package_list", "label": "包装清单", "kind": "missing"},
+    {"name": "certification", "label": "认证", "kind": "missing"},
+    {"name": "scene", "label": "使用场景", "kind": "matched", "value": "桌面办公、差旅"},
+]
+
+
+def product_facts(sku: str) -> list[dict]:
+    rows = []
+    for item in CHARGER_FACTS if sku == CHARGER_SKU else FACTS:
+        value = item.get("value", "")
+        rows.append({
+            "name": item["name"], "label": item["label"], "kind": item["kind"],
+            "erp": item.get("erp", value), "spec": item.get("spec", value),
+            "value": value, "acknowledged": int(item["kind"] == "matched"),
+            "forbid": int(item["kind"] == "missing"),
+        })
+    return rows
+
+
 EXPERTS = [
     {
         "id": "fact",
@@ -128,7 +156,7 @@ EXPERTS = [
         "platform": "amazon",
         "uses": 1664,
         "can_start": True,
-        "duties": ["按参考图保留主体，只生成背景和场景", "卖点文字后期贴上，不由模型写进画面", "给出主图、场景图和可下载文件"],
+        "duties": ["对照机身和接口，选用同款商品图", "卖点文字从已确认的参数中提取", "给出可下载的主图和场景图"],
     },
     {
         "id": "review",
@@ -177,8 +205,8 @@ SKILLS = [
     {"id": "confirm", "name": "确认事实", "who": "资料校验", "detail": "把人工选择写回本套事实"},
     {"id": "bullets", "name": "写标题与五点", "who": "文案", "detail": "只使用已确认事实，输出 used_facts"},
     {"id": "rewrite", "name": "重写这一条", "who": "文案", "detail": "只重跑一条 bullet"},
-    {"id": "subject", "name": "主体保留出图", "who": "设计师", "detail": "模型只画背景，主体像素贴回"},
-    {"id": "image_edit", "name": "换背景 / 局部重绘 / 改文字", "who": "设计师", "detail": "不重跑已通过的文案"},
+    {"id": "subject", "name": "主体保留出图", "who": "设计师", "detail": "以同款白底图为参照，核对机身与接口类型"},
+    {"id": "image_edit", "name": "换场景 / 换视角 / 改文字", "who": "设计师", "detail": "不重跑已通过的文案"},
     {"id": "review", "name": "自动审核", "who": "审核", "detail": "规则引擎、还原度、图文一致"},
     {"id": "export", "name": "导出", "who": "定稿后的运营", "detail": "Excel，或推送领星 Listing 草稿"},
 ]
@@ -186,15 +214,15 @@ SKILLS = [
 KNOWLEDGE = [
     {"kind": "tone", "title": "品牌语气与卖点优先级", "body": "语气专业、简洁、可信。卖点顺序：快充 > 便携 > 多设备 > 安全。不使用夸张比较级。"},
     {"kind": "banned", "title": "禁用词", "body": "best, #1, guaranteed, cheapest, FDA approved"},
-    {"kind": "glossary", "title": "术语表 · 德国站", "body": "Power Bank → Powerbank；Fast Charging → Schnellladen；portable charger → tragbares Ladegerät。单位用公制。"},
+    {"kind": "glossary", "title": "术语表 · 德国站", "body": "Charger → Ladegerät，when used alone → bei alleiniger Nutzung，Power Bank → Powerbank。保留功率条件。"},
     {"kind": "site_rule", "title": "站点规则 · Amazon US", "body": "五点正好 5 条，每条不超过 200 字符，以大写卖点短语开头。标题品牌名在前。"},
-    {"kind": "example", "title": "优秀样例", "body": "历史高转化标题以品牌 + 容量 + 功率 + 接口组成，不写未确认认证。"},
+    {"kind": "example", "title": "已确认的英文卖点", "body": "USB-C1 delivers up to 65 W when used alone. 功率与接口、使用条件同时出现。"},
 ]
 
 LAYERS = [
     {"id": "universal", "name": "通用层", "owner": "领星", "body": "只用已确认事实。缺失字段禁止提及。输出 JSON，并给出 used_facts。"},
     {"id": "site", "name": "站点层 · Amazon US", "owner": "领星", "body": "5 条 bullet，每条 ≤ 200 字符，大写短语开头。禁用符号按站点表。"},
-    {"id": "category", "name": "品类层 · 移动电源", "owner": "领星", "body": "卖点框架：功率、容量与重量、接口数量、包装清单。"},
+    {"id": "category", "name": "品类层 · 充电配件", "owner": "领星", "body": "功率与适用条件一起表述，核对接口型号和包装清单。"},
     {"id": "customer", "name": "客户层 · 岚川语气 v3", "owner": "客户管理员 / 实施", "body": "已发布。快充优先。禁用词与品牌语气自动带入下一次生成。"},
 ]
 
@@ -211,6 +239,7 @@ STATUS_LABEL = {
     "draft": "待导入",
     "awaiting_facts": "待确认事实",
     "generating": "生成中",
+    "failed": "生成中断",
     "ready_to_edit": "待修改",
     "in_review": "待审核",
     "approved": "已通过",

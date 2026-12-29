@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import { api, type Report, type TaskBrief } from "./api";
 import { catalogByPlatform, type CatalogExpert } from "./catalog";
-import { useApp } from "./context";
+import { CHARGER_FILES, DEFAULT_SKU, useApp } from "./context";
 import { AppTile, Face, KnowledgeScene, NavIcon } from "./icons";
+import { nodeNames, tierNames } from "./taskContent";
+import "./report.css";
 
 const FILTERS = [
   ["all", "全部"],
@@ -29,14 +31,14 @@ function expertLine(id: string, duties: string[]) {
 }
 
 const SKILL_LINE: Record<string, string> = {
-  erp: "按 SKU 从领星拉出容量、功率、接口这些参数。",
+  erp: "按 SKU 调取商品规格、功率和接口信息。",
   confirm: "把人选的参数写回这套商品，之后文案只能用这些。",
   bullets: "只用已确认的参数写标题和五点。",
   rewrite: "只改其中一条卖点，其余不动。",
-  subject: "只生成背景，商品本身用原图贴回。",
-  image_edit: "换背景、改局部或改贴字，不重写已经通过的文案。",
+  subject: "对照参考图复核机身、接口数量和类型。",
+  image_edit: "切换同款商品的场景、视角或贴字，已通过的文案保持不变。",
   review: "检查禁用词、参数，以及图片是否对得上商品。",
-  export: "导出 Excel，或推成领星里的 Listing 草稿。",
+  export: "导出 Excel，或模拟推送到领星 ERP 草稿。",
 };
 
 function skillLine(id: string, detail: string) {
@@ -84,8 +86,8 @@ export function Experts() {
       ...draft,
       text: first.prompt,
       experts,
-      sku: first.taskType === "localize" ? null : "VL-PB10K",
-      files: first.taskType === "localize" ? [] : ["岚川规格书.pdf", "白底参考图.png"],
+      sku: first.taskType === "localize" ? null : DEFAULT_SKU,
+      files: first.taskType === "localize" ? [] : CHARGER_FILES,
       designMode: items.some((item) => item.design),
       taskType: first.taskType || "new_listing",
       sourceId: first.taskType === "localize" ? boot.sources[0]?.id ?? null : null,
@@ -317,8 +319,8 @@ export function Connectors() {
               setDraft({
                 ...draft,
                 text: active.id === "tiktok" ? "把这个 SKU 写成 TikTok 商品标题和三条卖点。先校验资料。" : "从领星导入这个 SKU，先校验资料，再写标题和五点。",
-                sku: "VL-PB10K",
-                files: ["岚川规格书.pdf", "白底参考图.png"],
+                sku: DEFAULT_SKU,
+                files: CHARGER_FILES,
                 experts: ["fact", "copy", "review"],
                 taskType: "new_listing",
               });
@@ -336,9 +338,9 @@ export function Connectors() {
 const KB_KINDS = [
   { kind: "tone", tile: "brand", scene: "brand", title: "品牌语气", line: "快充优先，不写夸张比较" },
   { kind: "banned", tile: "banned", scene: "banned", title: "禁用词", line: "best、#1、未经确认的认证" },
-  { kind: "glossary", tile: "glossary", scene: "glossary", title: "术语表", line: "德国站用 Powerbank / Schnellladen" },
+  { kind: "glossary", tile: "glossary", scene: "glossary", title: "术语表", line: "德国站用 Ladegerät 表示充电器，保留单口使用条件" },
   { kind: "site_rule", tile: "rule", scene: "rule", title: "站点规则", line: "美国站五点，每条不超过 200 字" },
-  { kind: "example", tile: "example", scene: "example", title: "优秀样例", line: "品牌 + 容量 + 功率 + 接口" },
+  { kind: "example", tile: "example", scene: "example", title: "优秀样例", line: "最高功率与对应接口、使用条件一起表述" },
 ];
 
 export function Knowledge() {
@@ -421,9 +423,9 @@ export function Workbench() {
   }, []);
   const cols = [
     ["待确认事实", tasks.filter((task) => task.status === "draft" || task.status === "awaiting_facts")],
-    ["生成中", tasks.filter((task) => task.status === "generating" || task.status === "ready_to_edit")],
-    ["待审核", tasks.filter((task) => task.status === "in_review")],
-    ["已定稿", tasks.filter((task) => ["approved", "finalized", "exported"].includes(task.status))],
+    ["生成与修改", tasks.filter((task) => ["generating", "ready_to_edit", "failed"].includes(task.status))],
+    ["待审核或定稿", tasks.filter((task) => ["in_review", "approved"].includes(task.status))],
+    ["已定稿", tasks.filter((task) => ["finalized", "exported"].includes(task.status))],
   ] as const;
   return (
     <div className="page">
@@ -487,8 +489,8 @@ export function Skills() {
                 ...draft,
                 text: skill.detail,
                 experts: skill.id.includes("image") || skill.id === "subject" ? ["fact", "design", "review"] : ["fact", "copy", "review"],
-                sku: "VL-PB10K",
-                files: ["白底参考图.png"],
+                sku: DEFAULT_SKU,
+                files: CHARGER_FILES,
                 designMode: skill.id === "image_edit" || skill.id === "subject",
                 taskType: "new_listing",
               });
@@ -529,8 +531,8 @@ export function Team() {
                     ...draft,
                     text: "给这个 SKU 做一套美国站 Listing。先校验资料。",
                     experts,
-                    sku: "VL-PB10K",
-                    files: ["白底参考图.png"],
+                    sku: DEFAULT_SKU,
+                    files: CHARGER_FILES,
                     taskType: "new_listing",
                     designMode: expert.id === "design",
                   });
@@ -593,45 +595,128 @@ export function Schedules() {
   );
 }
 
+function ReportEntry({ task }: { task: Report["session"]["tasks"][number] }) {
+  const { go } = useApp();
+  const first = task.first_pass == null ? "首轮待判定" : task.first_pass ? "首轮可用" : "首轮未通过";
+  const changed = task.initial !== task.latest;
+  return (
+    <details className="report-task">
+      <summary>
+        <span>{task.title}</span>
+        <span className="report-status">{task.status_label} · {first}</span>
+        <b>¥{task.cost.toFixed(2)}</b>
+      </summary>
+      {task.rejections.map((reason, i) => (
+        <p className="status-wait" key={i}>第 {i + 1} 次驳回 · {reason}</p>
+      ))}
+      {changed && (
+        <div className="report-diff">
+          <div><b>首稿</b><p>{task.initial}</p></div>
+          <div><b>当前版本</b><p>{task.latest}</p></div>
+        </div>
+      )}
+      {task.calls.length > 0 && (
+        <table className="table">
+          <thead><tr><th>步骤</th><th>模型档位</th><th>执行情况</th><th>模拟费用</th></tr></thead>
+          <tbody>
+            {task.calls.map((call, i) => (
+              <tr key={i}>
+                <td>{nodeNames[call.node] || call.node}</td>
+                <td>{tierNames[call.tier] || call.tier}</td>
+                <td>
+                  {call.retry_index > 0 ? `重试 ${call.retry_index}` : "执行"}
+                  {call.escalated && " · 升档"}
+                </td>
+                <td>¥{call.cost.toFixed(2)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      <div className="row-actions">
+        <button type="button" className="ghost" onClick={() => go(`/c/${task.id}`)}>查看任务详情</button>
+      </div>
+    </details>
+  );
+}
+
 export function Report() {
   const { boot, toast, reload } = useApp();
   const [report, setReport] = useState<Report | null>(null);
   const [name, setName] = useState("");
+  const [error, setError] = useState("");
   useEffect(() => {
-    api.report().then(setReport);
+    let live = true;
+    const load = async () => {
+      try {
+        const result = await api.report();
+        if (live) {
+          setReport(result);
+          setError("");
+        }
+      } catch (e) {
+        if (live) setError(e instanceof Error ? e.message : "无法加载使用报告");
+      }
+    };
+    load();
+    window.addEventListener("focus", load);
+    return () => {
+      live = false;
+      window.removeEventListener("focus", load);
+    };
   }, [boot.members.length]);
-  if (!report) return <div className="page">正在汇总试点数据…</div>;
+  if (!report) return <div className="page">{error || "正在汇总使用数据…"}</div>;
   const max = Math.max(1, ...report.reasons.map((item) => item.count));
   const canInvite = boot.me.role === "implementer";
+  const { session } = report;
   return (
-    <div className="page">
-      <h2>月度使用报告 · 岚川 Voltline</h2>
+    <div className="page report-page">
+      <h2 className="page-title">使用报告 · {boot.workspace.name}</h2>
+      <p className="page-lead">工作区自上次重置以来的生成任务，按演示单价计算模型费用。</p>
+      {error && <p role="alert" className="status-wait">{error}</p>}
       <div className="stats">
         <div className="stat">
-          <span className="muted">单套耗时</span>
-          <b>{report.avg_minutes} 分钟</b>
-          试点前 {report.baseline_minutes} 分钟
+          <span className="muted">已定稿</span>
+          <b>{session.qualified} 套</b>
+          共 {session.generated} 套进入生成
         </div>
         <div className="stat">
           <span className="muted">首轮可用率</span>
-          <b>{Math.round(report.first_pass_rate * 100)}%</b>
-          目标 80%
+          <b>{session.first_pass_rate == null ? "—" : `${Number((session.first_pass_rate * 100).toFixed(1))}%`}</b>
+          {session.first_pass_count} 套可用{session.pending > 0 && ` · ${session.pending} 套待判定`}
         </div>
         <div className="stat">
-          <span className="muted">模型成本</span>
-          <b>−{Math.round(report.model_cost_down * 100)}%</b>
-          ¥{report.avg_model_cost} / 套，初版 ¥{report.baseline_model_cost}
+          <span className="muted">累计模型费</span>
+          <b>¥{session.total_cost.toFixed(2)}</b>
+          含重试 {session.retry_count} 次
         </div>
         <div className="stat">
-          <span className="muted">综合成本</span>
-          <b>−{Math.round(report.comprehensive_down * 100)}%</b>
-          含人力、外包、模型费和服务费
+          <span className="muted">每套合格内容模型费</span>
+          <b>{session.cost_per_qualified == null ? "—" : `¥${session.cost_per_qualified.toFixed(2)}`}</b>
+          累计模型费 ÷ 已定稿套数
         </div>
+      </div>
+      <div className="plain-card report-list">
+        <h3>任务明细</h3>
+        {session.generated === 0 ? (
+          <p>首次生成后，这里会显示各步骤费用、文案修订和人工驳回记录。</p>
+        ) : (
+          <>
+            <p>首轮纳入生成失败的任务。仅修正格式和句末标点可计为小改，重试成功仍保留首轮结果。</p>
+            {session.tasks.map((task) => <ReportEntry key={task.id} task={task} />)}
+          </>
+        )}
+      </div>
+      <div className="plain-card report-project">
+        <h3>项目验收口径</h3>
+        <p>项目结果 · 单套制作从 90 分钟降至 20 分钟，合格内容综合成本降低 30%，单位合格内容模型成本较初始 AI 版本降低 35%。</p>
+        <p>项目目标 · 首轮生成可用率 80%。</p>
       </div>
       <div className="split" style={{ marginTop: 16 }}>
         <div className="plain-card">
-          <b>驳回原因</b>
-          {report.reasons.map((item) => (
+          <h3>预置样例 · 驳回原因</h3>
+          <p>{report.note}</p>
+          {report.reasons.filter((item) => item.count > 0).map((item) => (
             <div key={item.id} style={{ marginTop: 10 }}>
               <div className="bullet">
                 <span>{item.label}</span>
@@ -643,19 +728,17 @@ export function Report() {
             </div>
           ))}
           <p>{report.advice}</p>
+          <p>样例平均用时 {report.avg_minutes} 分钟，平均模型费 ¥{report.avg_model_cost.toFixed(2)}，定稿后导出或推送比例 {Math.round(report.adoption * 100)}%。</p>
         </div>
         <div className="plain-card">
-          <b>另外两个验收数</b>
-          <p>采用率 {Math.round(report.adoption * 100)}%（导出或推送 ÷ 定稿）</p>
-          <p>同等范围交付成本 −{Math.round(report.delivery_down * 100)}%</p>
+          <h3>成员与额度</h3>
           <p>
-            额度 {report.quota.used} / {report.quota.total} 套
+            已用额度 {report.quota.used} / {report.quota.total} 套（含预置样例）
           </p>
-          <b>成员</b>
           {report.members.map((member) => (
             <div key={member.id} className="bullet">
               <span>{member.name}</span>
-              <span className="muted">{member.role}</span>
+              <span className="muted">{boot.roles.find((role) => role.id === member.id)?.title || member.role}</span>
             </div>
           ))}
           {canInvite && (
@@ -687,9 +770,19 @@ export function Report() {
 export function Guide() {
   const { toast, go, reload } = useApp();
   return (
-    <div className="page">
-      <h2>产品使用指南</h2>
+    <div className="page report-guide">
+      <h2 className="page-title">产品使用指南</h2>
+      <p className="page-lead">以下演示使用预置商品、模拟模型调用和 ERP 草稿。Excel 文件可下载。</p>
       <div className="plain-card">
+        <h3>用 {DEFAULT_SKU} 黑色三口充电器完成一次美国站上新</h3>
+        <ol>
+          <li><b>准备资料。</b>陈予安在首页点「调取参数」和「用这组参数」，采用预填的美国站图文需求，保留四位顾问和 Auto，点击发送。</li>
+          <li><b>核对功率。</b>在顾问的回复下点「打开校验单」，对照 ERP 的 45W 和规格书的 65W。选规格书，核实 USB-C1 单独使用的条件，点「缺失项全部不提及」。也可以回复「按规格书 65W，缺失项不提及」。在校验单中点「确认并开始生成」。</li>
+          <li><b>查看复核记录。</b>对比首稿与修订稿，核对功率条件，检查赠线承诺是否移除。对照参考图确认两个 USB-C 和一个 USB-A。</li>
+          <li><b>局部修改。</b>在同一个对话框发送「精简第 1 条」或「换成假日出行场景」。核对顾问的回复，再发送「提交审核」。</li>
+          <li><b>人工审核。</b>发送「切换到林审」，核对事实、外观和图文一致性。发送「驳回」后在对话中选择原因，或发送「通过」继续。切换到陈予安后发送「确认定稿」。</li>
+          <li><b>交付与复盘。</b>导出 Excel 或模拟推送到 ERP。做德国站时再次核对单口使用条件。在使用报告中展开本次任务，查看重试成本与返工记录。</li>
+        </ol>
         <div className="row-actions">
           <button className="primary" onClick={() => go("/")}>
             回到首页
@@ -697,10 +790,15 @@ export function Guide() {
           <button
             className="ghost"
             onClick={async () => {
-              await api.reset();
-              await reload();
-              toast("演示数据已重置");
-              go("/");
+              if (!window.confirm("重置将清除工作区中创建的任务和配置，恢复初始演示数据。确认重置？")) return;
+              try {
+                await api.reset();
+                await reload();
+                toast("演示数据已重置");
+                go("/");
+              } catch (e) {
+                toast(e instanceof Error ? e.message : "重置失败");
+              }
             }}
           >
             重置演示数据

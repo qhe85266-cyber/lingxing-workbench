@@ -1,14 +1,18 @@
 # -*- coding: utf-8 -*-
-"""领星商品内容工作台 API。一条任务一个 task_id，人工决定先落库。"""
+"""领星工作台 API。一条任务一个 task_id，人工决定先落库。"""
 
+import re
 import time
 from io import BytesIO
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from openpyxl import Workbook
+from openpyxl.drawing.image import Image as WorkbookImage
+from openpyxl.styles import Alignment, Font, PatternFill
+from PIL import Image
 from pydantic import BaseModel, Field
 
 from app.content import (
@@ -17,13 +21,14 @@ from app.content import (
     DEFAULT_EXPERTS,
     DESIGN,
     EXPERTS,
-    FACTS,
+    CHARGER_NAME,
+    CHARGER_SKU,
+    product_facts,
     LAYERS,
     LOCAL_EXPERTS,
     OPS,
     REASONS,
     REVIEW,
-    STAFF,
     ROLE_LABEL,
     SKILLS,
     STATUS_LABEL,
@@ -32,11 +37,11 @@ from app.content import (
 from app.db import (
     DATA,
     active_seconds,
-    changed,
     dumps,
     event,
     experts_public,
-    extra_banned,
+    insert_product_facts,
+    transaction,
     init,
     loads,
     nid,
@@ -47,10 +52,12 @@ from app.db import (
     run,
     touch,
 )
-from app.pipeline import HAS_GRAPH, apply_partial, start_generate
-from app.rules import check_copy
+from app import charger_art, enterprise
+from app.images import CHARGER_SCENES, charger_scene_preview
+from app.pipeline import HAS_GRAPH, StaleEditError, apply_partial, current_image_card, start_generate, validate_task
+from app.reporting import build_report, first_pass
 
-app = FastAPI(title="领星商品内容工作台", version="3.0")
+app = FastAPI(title="领星工作台 · 跨境商品内容与经营问答", version="4.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -60,11 +67,17 @@ app.add_middleware(
 
 DIST = Path(__file__).resolve().parents[2] / "web" / "dist"
 QUOTA_TOTAL = 200
+FLOW_EVENTS = (
+    "fact_conflict_confirm", "generate_submit", "generate_retry", "partial_edit",
+    "review_submit", "review_action", "review_withdraw", "review_reopen",
+    "content_finalize", "finalize_revoke", "content_export", "export_reopen",
+)
 
 
 @app.on_event("startup")
 def _startup():
     init()
+    enterprise.init()
 
 
 def current_user(x_demo_user: str = Header(default="chen")):
@@ -79,19 +92,38 @@ def guard(user, roles: set[str]):
         raise HTTPException(403, f"当前是{ROLE_LABEL[user['role']]}，不能做这一步")
 
 
-def first_pass(task: dict):
-    if not task.get("first_review_result"):
-        return None
-    if task["first_review_result"] not in ("pass", "revise_pass"):
-        return False
-    if not task.get("first_review_eligible"):
-        return False
-    count = task["partial_at_submit"]
-    if count is None:
-        count = task.get("partial_edit_count") or 0
-    return count <= 3
+def require_task(task_id: str, *allowed: str) -> dict:
+    task = one("select * from tasks where id=?", (task_id,))
+    if not task:
+        raise HTTPException(404, "找不到这套内容")
+    if task["cohort"] == "pilot":
+        raise HTTPException(409, "试点归档仅供查看")
+    if allowed and task["status"] not in allowed:
+        raise HTTPException(409, "任务状态已变化，请查看当前步骤")
+    return task
 
 
+def require_valid(task_id: str, replacement: dict | None = None):
+    issues = validate_task(task_id, replacement=replacement)
+    if issues:
+        raise HTTPException(409, "请先处理复核问题 · " + issues[0]["suggest"])
+
+
+def _flow_events(task_id: str) -> list[dict]:
+    params = ",".join("?" for _ in FLOW_EVENTS)
+    events = []
+    for row in q(
+        f"select id,name,payload,created_at from events where task_id=? and name in ({params}) order by id",
+        (task_id, *FLOW_EVENTS),
+    ):
+        payload = loads(row["payload"], {})
+        if row["name"] == "fact_conflict_confirm" and not payload.get("message"):
+            continue
+        events.append({**row, "payload": payload})
+    return events
+
+
+@transaction()
 def view(task_id: str):
     task = one("select * from tasks where id=?", (task_id,))
     if not task:
@@ -110,7 +142,17 @@ def view(task_id: str):
     facts = q("select * from facts where task_id=?", (task_id,))
     messages = q("select * from messages where task_id=? order by created_at", (task_id,))
     pending = [f for f in facts if not f["acknowledged"]]
-    return {"task": task, "cards": cards, "facts": facts, "messages": messages, "pending_facts": len(pending)}
+    calls = q("select node,tier,cost,retry_index,escalated from usages where task_id=? order by id", (task_id,))
+    for call in calls:
+        call["escalated"] = bool(call["escalated"])
+    issues = []
+    if task["cohort"] != "pilot" and task["status"] in ("ready_to_edit", "in_review", "approved", "finalized", "exported"):
+        issues = validate_task(task_id)
+    return {
+        "task": task, "cards": cards, "facts": facts, "messages": messages,
+        "usages": calls, "blocking_issues": issues, "pending_facts": len(pending),
+        "flow_events": _flow_events(task_id) if task["cohort"] != "pilot" else [],
+    }
 
 
 def _expert_name(expert_id: str) -> str:
@@ -144,26 +186,24 @@ def _normalize_experts(task_type: str, expert_ids: list[str]) -> list[str]:
     return seen
 
 
-def _insert_facts(task_id: str, inherited: bool):
-    for fact in FACTS:
-        kind = fact["kind"]
-        if inherited:
-            value = "30W" if fact["name"] == "power" else (fact.get("value") or fact["erp"])
-            forbid = 1 if fact["name"] == "certification" else 0
-            ack = 1
-            kind = "missing" if fact["name"] == "certification" else "matched"
-            if fact["name"] == "power":
-                value = "30W"
-        else:
-            value = fact.get("value") or ""
-            if kind != "matched":
-                value = ""
-            forbid = 1 if kind == "missing" else 0
-            ack = 1 if kind == "matched" else 0
-        run(
-            "insert into facts(task_id, name, label, kind, erp, spec, value, forbid, acknowledged) values (?,?,?,?,?,?,?,?,?)",
-            (task_id, fact["name"], fact["label"], kind, fact["erp"], fact["spec"], value, forbid, ack),
-        )
+def _inherit_source(con, task_id: str, source: dict, reuse_copy: bool):
+    con.execute(
+        """insert into facts(task_id,name,label,kind,erp,spec,value,forbid,acknowledged)
+           select ?,name,label,kind,erp,spec,value,forbid,acknowledged from facts where task_id=?""",
+        (task_id, source["id"]),
+    )
+    if not one("select 1 from facts where task_id=?", (task_id,)):
+        raise HTTPException(400, "源任务没有可复用的事实记录")
+    if reuse_copy:
+        copy = one("select * from cards where task_id=? and type='copy' and status='ready' order by created_at desc limit 1", (source["id"],))
+        if not copy:
+            raise HTTPException(400, "源任务没有已审文案")
+        original = loads(copy["payload"])
+        payload = {k: original[k] for k in ("title", "bullets", "description", "template") if k in original}
+        payload["inherited"] = True
+        run("""insert into cards(id, task_id, expert_id, type, status, payload, version, parent_card_id, created_at)
+               values(?,?,'copy','copy','ready',?,1,?,?)""",
+            (nid("card"), task_id, dumps(payload), copy["id"], time.time()))
 
 
 class CreateIn(BaseModel):
@@ -178,12 +218,16 @@ class CreateIn(BaseModel):
 class ConfirmIn(BaseModel):
     choice: str
     value: str = ""
+    message: str = Field(default="", max_length=4000)
 
 
 class PartialIn(BaseModel):
     action: str
     target: str = "bullet:3"
     instruction: str = ""
+    message: str = Field(default="", max_length=4000)
+    variant: int | None = Field(default=None, strict=True, ge=0, le=len(CHARGER_SCENES) - 1)
+    base_card_id: str | None = Field(default=None, min_length=1, max_length=80)
 
 
 class ReviewIn(BaseModel):
@@ -227,7 +271,7 @@ class RenameIn(BaseModel):
 
 @app.get("/v1/health")
 def health():
-    return {"ok": True, "version": "3.0", "graph": "langgraph" if HAS_GRAPH else "sequential"}
+    return {"ok": True, "version": "4.0", "graph": "langgraph" if HAS_GRAPH else "sequential"}
 
 
 @app.get("/v1/bootstrap")
@@ -242,8 +286,10 @@ def bootstrap(user=Depends(current_user)):
         {"id": t["id"], "title": t["title"], "sku": t["sku"]}
         for t in tasks
         if t["site"] == "amazon_us" and t["status"] in ("finalized", "exported")
+        and t["cohort"] != "pilot" and t["sku"] in (CHARGER_SKU, "VL-PB10K")
     ]
     return {
+        "product": {"sku": CHARGER_SKU, "name": CHARGER_NAME, "facts": product_facts(CHARGER_SKU)},
         "me": {**user, "role_label": ROLE_LABEL[user["role"]]},
         "workspace": {"id": "ws_lan", "name": "岚川 Voltline", "plan": "定制档"},
         "quota": {"total": QUOTA_TOTAL, "used": quota_used()},
@@ -270,74 +316,61 @@ def list_tasks(user=Depends(current_user)):
 
 
 @app.post("/v1/tasks")
+@transaction()
 def create_task(body: CreateIn, user=Depends(current_user)):
-    guard(user, ACTOR)
-    if quota_used() >= QUOTA_TOTAL and body.sku:
+    guard(user, OPS)
+    if quota_used() >= QUOTA_TOTAL:
         raise HTTPException(400, "额度已用完")
-    experts = _normalize_experts(body.task_type, body.expert_ids)
-    now = time.time()
-    task_id = nid("task")
-    if body.task_type == "localize":
-        source = one("select * from tasks where id=?", (body.source_task_id,))
-        if not source or source["status"] not in ("finalized", "exported") or source["site"] != "amazon_us":
-            raise HTTPException(400, "需要先有一套已定稿的美国站内容")
-        title = "DE · 岚川 10000mAh 移动电源"
-        site = "amazon_de"
+    if body.model_override not in (None, "medium", "strong"):
+        raise HTTPException(400, "请选择 Auto、中等档或强模型档")
+    kind = body.task_type
+    if kind not in ("new_listing", "localize", "refresh_image", "holiday"):
+        raise HTTPException(400, "不支持的商品任务")
+    if kind == "new_listing" and re.search(r"节日|圣诞|黑五|大促|新年", body.text):
+        kind = "holiday"
+    experts = _normalize_experts(kind, body.expert_ids)
+    source = None
+    sku = body.sku or CHARGER_SKU
+    if kind in ("localize", "refresh_image"):
+        if not body.source_task_id:
+            raise HTTPException(400, "请先选择已定稿的美国站任务")
+        source = require_task(body.source_task_id, "finalized", "exported")
+        if source["site"] != "amazon_us":
+            raise HTTPException(400, "仅支持从美国站定稿创建")
         sku = source["sku"]
-        product = source["product_name"]
-        status = "awaiting_facts"
-        _insert_facts(task_id, True)
-        summary = "已继承美国站已确认事实，无冲突。认证仍然禁写。单位按德国站用公制。"
-    else:
-        title = "US · 岚川 10000mAh 移动电源" if body.sku else (body.text.strip()[:28] or "未命名任务")
-        site = "amazon_us"
-        sku = body.sku
-        product = "10000mAh 移动电源" if body.sku else ""
-        if not body.sku:
-            status = "draft"
-            summary = "还没有商品资料。请从 ERP 导入 SKU，或上传规格书和白底图。"
+        if kind == "refresh_image":
+            experts = ["fact", "design", "review"]
+    if sku not in (CHARGER_SKU, "VL-PB10K"):
+        raise HTTPException(400, "请从演示商品中选择 SKU")
+    if kind == "holiday" and "design" not in experts:
+        experts = list(DEFAULT_EXPERTS)
+    product = CHARGER_NAME if sku == CHARGER_SKU else "10000mAh 移动电源"
+    site = "amazon_de" if kind == "localize" else "amazon_us"
+    label = {"localize": "德国站", "refresh_image": "老品换图", "holiday": "节日上新"}.get(kind)
+    title = f"{label or 'US'} · 岚川 {product}"
+    task_id = nid("task")
+    now = time.time()
+    run(
+        """insert into tasks(id,title,site,sku,product_name,task_type,status,cohort,expert_ids,
+               source_task_id,model_override,template_label,created_at)
+           values (?,?,?,?,?,?,'awaiting_facts','session',?,?,?,?,?)""",
+        (task_id, title, site, sku, product, kind, dumps(experts), source["id"] if source else None,
+         body.model_override, source["template_label"] if kind == "refresh_image" else "", now),
+    )
+    with transaction() as con:
+        if source:
+            _inherit_source(con, task_id, source, kind == "refresh_image")
         else:
-            status = "awaiting_facts"
-            _insert_facts(task_id, False)
-            summary = "1 处冲突，1 个禁写字段。冲突确认前不会生成。"
-    run(
-        """insert into tasks(id, title, site, sku, product_name, task_type, status, cohort, expert_ids,
-           source_task_id, model_override, template_label, created_at)
-           values (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (
-            task_id,
-            title,
-            site,
-            sku,
-            product,
-            body.task_type,
-            status,
-            "session",
-            dumps(experts),
-            body.source_task_id,
-            body.model_override,
-            "",
-            now,
-        ),
-    )
-    text = body.text.strip() or title
-    run("insert into messages(id, task_id, text, created_at) values (?,?,?,?)", (nid("msg"), task_id, text, now))
-    run(
-        "insert into cards(id, task_id, expert_id, type, status, payload, version, created_at) values (?,?,?,?,?,?,?,?)",
-        (
-            nid("card"),
-            task_id,
-            "fact",
-            "fact",
-            "ready",
-            dumps({"summary": summary, "inherited": body.task_type == "localize"}),
-            1,
-            now,
-        ),
-    )
-    event(task_id, "task_create", {"task_type": body.task_type, "user": user["id"]})
-    if sku:
-        event(task_id, "material_import", {"sku": sku, "missing": ["certification"] if body.task_type != "localize" else []})
+            insert_product_facts(con, task_id, sku)
+    missing = [f["name"] for f in q("select name from facts where task_id=? and forbid=1", (task_id,))]
+    summary = "已复用定稿事实" if source else "请确认功率冲突与缺失项"
+    run("insert into messages(id, task_id, text, created_at) values (?,?,?,?)",
+        (nid("msg"), task_id, body.text.strip() or title, now))
+    run("""insert into cards(id, task_id, expert_id, type, status, payload, version, created_at)
+           values (?,?,'fact','fact','ready',?,1,?)""",
+        (nid("card"), task_id, dumps({"summary": summary, "inherited": bool(source)}), now))
+    event(task_id, "task_create", {"task_type": kind, "user": user["id"]})
+    event(task_id, "material_import", {"sku": sku, "missing": missing})
     touch(task_id)
     return view(task_id)
 
@@ -355,111 +388,166 @@ def rename(task_id: str, body: RenameIn, user=Depends(current_user)):
 
 
 @app.post("/v1/tasks/{task_id}/facts/{name}/confirm")
+@transaction()
 def confirm_fact(task_id: str, name: str, body: ConfirmIn, user=Depends(current_user)):
-    guard(user, ACTOR)
-    fact = one("select * from facts where task_id=? and name=?", (task_id, name))
-    if not fact:
-        raise HTTPException(404, "没有这个字段")
-    if body.choice == "spec":
-        value, kind = fact["spec"], "confirmed"
-    elif body.choice == "erp":
-        value, kind = fact["erp"], "confirmed"
-    elif body.choice == "omit":
-        value, kind = "", "missing"
-    elif body.choice == "fill":
-        value = body.value.strip()
-        if not value:
-            raise HTTPException(400, "先写上要补的内容")
-        kind = "confirmed"
+    guard(user, OPS)
+    task = require_task(task_id, "awaiting_facts")
+    if task["source_task_id"]:
+        raise HTTPException(409, "本任务沿用已定稿的商品事实")
+    if name == "missing" and body.choice == "omit":
+        run("""update facts set acknowledged=1, forbid=1, value='' where task_id=?
+               and erp='' and spec='' and acknowledged=0""", (task_id,))
+        value = ""
     else:
-        raise HTTPException(400, "无法确认这个值")
-    forbid = 1 if body.choice == "omit" else 0
-    run(
-        "update facts set value=?, kind=?, acknowledged=1, forbid=? where task_id=? and name=?",
-        (value, kind, forbid, task_id, name),
-    )
-    event(task_id, "fact_conflict_confirm", {"field": name, "choice": body.choice, "value": value})
+        fact = one("select * from facts where task_id=? and name=?", (task_id, name))
+        if not fact:
+            raise HTTPException(404, "没有这个字段")
+        choice = body.choice
+        if choice in ("spec", "erp") and fact["erp"] and fact["spec"] and fact["erp"] != fact["spec"]:
+            value = fact[choice]
+        elif choice in ("fill", "omit") and not fact["erp"] and not fact["spec"]:
+            value = body.value.strip() if choice == "fill" else ""
+            if choice == "fill" and not value:
+                raise HTTPException(400, "先填写已核实的内容")
+        else:
+            raise HTTPException(400, "该字段不能这样确认")
+        run("""update facts set value=?, kind=?, acknowledged=1, forbid=? where task_id=? and name=?""",
+            (value, "confirmed" if value else "missing", int(not value), task_id, name))
+    payload = {"field": name, "choice": body.choice, "value": value, "user": user["id"]}
+    if body.message.strip():
+        payload["message"] = body.message.strip()
+    event(task_id, "fact_conflict_confirm", payload)
     touch(task_id)
     pending = one("select count(*) c from facts where task_id=? and acknowledged=0", (task_id,))["c"]
-    summary = "事实已确认，可以开始生成。" if pending == 0 else f"还有 {pending} 项没确认。冲突确认前不会生成。"
-    run(
-        "update cards set payload=? where task_id=? and type='fact'",
-        (dumps({"summary": summary, "inherited": False}), task_id),
-    )
+    summary = "事实已确认，可以开始生成。" if not pending else f"还有 {pending} 项待确认。"
+    run("update cards set payload=? where task_id=? and type='fact'",
+        (dumps({"summary": summary, "inherited": False}), task_id))
     return view(task_id)
 
 
 @app.post("/v1/tasks/{task_id}/generate")
+@transaction()
 def generate(task_id: str, user=Depends(current_user)):
-    guard(user, ACTOR)
-    task = one("select * from tasks where id=?", (task_id,))
-    if not task:
-        raise HTTPException(404, "找不到这套内容")
-    if task["status"] != "awaiting_facts":
-        raise HTTPException(409, "现在不能开始生成")
-    pending = one("select count(*) c from facts where task_id=? and acknowledged=0", (task_id,))["c"]
-    if pending:
-        raise HTTPException(400, "还有冲突或禁写字段未确认")
+    guard(user, OPS)
+    require_task(task_id, "awaiting_facts")
+    if one("select 1 from facts where task_id=? and acknowledged=0", (task_id,)):
+        raise HTTPException(400, "还有冲突或缺失项未确认")
     if quota_used() >= QUOTA_TOTAL:
         raise HTTPException(400, "额度已用完")
-    token = nid("run")
-    n = changed(
-        "update tasks set run_lock=?, status='generating' where id=? and run_lock is null and status='awaiting_facts'",
-        (token, task_id),
-    )
-    if n != 1:
-        raise HTTPException(409, "这一套正在生成")
-    event(task_id, "generate_submit", {"override": task["model_override"]})
+    return _start(task_id, "generate_submit", user["id"])
+
+
+@app.post("/v1/tasks/{task_id}/retry")
+@transaction()
+def retry(task_id: str, user=Depends(current_user)):
+    guard(user, OPS)
+    require_task(task_id, "failed")
+    run("update cards set status='superseded' where task_id=? and type='error'", (task_id,))
+    return _start(task_id, "generate_retry", user["id"])
+
+
+def _start(task_id: str, action: str, user_id: str):
+    run("update tasks set run_lock=?, status='generating' where id=?", (nid("run"), task_id))
+    event(task_id, action, {"user": user_id})
     touch(task_id)
     start_generate(task_id, background=True)
     return view(task_id)
 
 
+@transaction()
+def _scene_card(task_id: str, card_id: str | None, user) -> dict:
+    guard(user, DESIGN)
+    task = require_task(task_id, "ready_to_edit")
+    if task["sku"] != CHARGER_SKU:
+        raise HTTPException(404, "这件商品暂无可选场景图")
+    if task["run_lock"]:
+        raise HTTPException(409, "这一套正在生成")
+    card = current_image_card(task_id)
+    if not card:
+        raise HTTPException(404, "这套内容还没有场景图")
+    if card_id is not None and card_id != card["id"]:
+        raise HTTPException(409, "当前场景已更新，请重新打开选图")
+    return card
+
+
+@app.get("/v1/tasks/{task_id}/scene-options")
+def scene_options(task_id: str, card_id: str | None = None, user=Depends(current_user)):
+    card = _scene_card(task_id, card_id, user)
+    return {
+        "card_id": card["id"],
+        "current_variant": loads(card["payload"]).get("variant", 0),
+        "options": [
+            {"variant": variant, "label": label,
+             "url": f"/v1/tasks/{task_id}/scene-options/{variant}?card_id={card['id']}"}
+            for variant, (_, label) in enumerate(CHARGER_SCENES)
+        ],
+    }
+
+
+@app.get("/v1/tasks/{task_id}/scene-options/{variant}")
+def scene_option_image(task_id: str, variant: int, card_id: str, user=Depends(current_user)):
+    if not 0 <= variant < len(CHARGER_SCENES):
+        raise HTTPException(404, "找不到这张场景图")
+    card = _scene_card(task_id, card_id, user)
+    overlay = loads(card["payload"])["scene"].get("overlay", "")
+    try:
+        image = charger_scene_preview(variant, overlay)
+    except OSError as exc:
+        raise HTTPException(503, "场景图暂时无法预览，请重试") from exc
+    return Response(content=image, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
 @app.post("/v1/tasks/{task_id}/partial")
+@transaction()
 def partial(task_id: str, body: PartialIn, user=Depends(current_user)):
-    if body.action == "rewrite":
-        guard(user, ACTOR)
-    else:
-        guard(user, ACTOR)
-    task = one("select * from tasks where id=?", (task_id,))
-    if not task or task["status"] != "ready_to_edit":
-        raise HTTPException(409, "提交审核之后要先撤回，才能再改")
+    guard(user, OPS if body.action == "rewrite" else DESIGN)
+    task = require_task(task_id, "ready_to_edit")
+    if task["task_type"] == "refresh_image" and body.action == "rewrite":
+        raise HTTPException(409, "换图任务的已审文案已锁定")
     if task["run_lock"]:
         raise HTTPException(409, "这一套正在生成")
     if body.action not in ("rewrite", "change_bg", "inpaint", "overlay"):
         raise HTTPException(400, "不支持这个修改")
     try:
-        apply_partial(task_id, body.action, body.target, body.instruction)
-    except RuntimeError as exc:
+        changed_card_id = apply_partial(
+            task_id, body.action, body.target, body.instruction, user_id=user["id"], message=body.message.strip(),
+            variant=body.variant, base_card_id=body.base_card_id,
+        )
+    except StaleEditError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (ValueError, RuntimeError) as exc:
         raise HTTPException(400, str(exc)) from exc
-    touch(task_id)
+    if changed_card_id:
+        touch(task_id)
     return view(task_id)
 
 
 @app.post("/v1/tasks/{task_id}/review/submit")
+@transaction()
 def submit_review(task_id: str, user=Depends(current_user)):
-    guard(user, ACTOR)
-    task = one("select * from tasks where id=?", (task_id,))
-    if not task or task["status"] != "ready_to_edit":
-        raise HTTPException(409, "现在不能提交审核")
+    guard(user, OPS)
+    task = require_task(task_id, "ready_to_edit")
+    require_valid(task_id)
+    run("update cards set status='superseded' where task_id=? and type='human_review'", (task_id,))
     if task["partial_at_submit"] is None:
         run("update tasks set partial_at_submit=? where id=?", (task["partial_edit_count"], task_id))
-    run("update tasks set status='in_review' where id=?", (task_id,))
+    run("update tasks set status='in_review',submitted_by=? where id=?", (user["id"], task_id))
     run(
         "insert into cards(id, task_id, expert_id, type, status, payload, version, created_at) values (?,?,?,?,?,?,?,?)",
         (nid("card"), task_id, "review", "human_review", "ready", dumps({"waiting": True}), 1, time.time()),
     )
-    event(task_id, "review_submit", {"partial": task["partial_edit_count"]})
+    event(task_id, "review_submit", {"partial": task["partial_edit_count"], "user": user["id"]})
     touch(task_id)
     return view(task_id)
 
 
 @app.post("/v1/tasks/{task_id}/review")
+@transaction()
 def review(task_id: str, body: ReviewIn, user=Depends(current_user)):
-    guard(user, REVIEW | OPS)
-    task = one("select * from tasks where id=?", (task_id,))
-    if not task or task["status"] != "in_review":
-        raise HTTPException(409, "这套内容不在待审核")
+    guard(user, REVIEW)
+    task = require_task(task_id, "in_review")
+    if task["submitted_by"] == user["id"]:
+        raise HTTPException(403, "请另一位成员审核此版本")
     now = time.time()
     if body.action == "reject":
         allowed = {k for k, _ in REASONS}
@@ -473,46 +561,56 @@ def review(task_id: str, body: ReviewIn, user=Depends(current_user)):
             (body.reason_code, task_id),
         )
         run(
-            "update cards set payload=? where task_id=? and type='human_review'",
+            "update cards set payload=? where task_id=? and type='human_review' and status='ready'",
             (dumps({"result": "reject", "reason": label, "note": body.note or ""}), task_id),
         )
-        event(task_id, "review_action", {"action": "reject", "reason": body.reason_code})
+        event(task_id, "review_action", {"action": "reject", "reason": body.reason_code, "note": body.note, "user": user["id"]})
     elif body.action in ("pass", "revise_pass"):
         diff = ""
+        revised_card_id = None
         if body.action == "revise_pass":
+            if task["task_type"] == "refresh_image":
+                raise HTTPException(409, "老品换图只允许修改图片")
             card = one("select * from cards where task_id=? and type='copy' and status='ready' order by created_at desc limit 1", (task_id,))
             if not card:
                 raise HTTPException(400, "没有可改的文案")
             payload = loads(card["payload"], {})
             bullets = payload.get("bullets") or []
-            index = body.bullet_index or 1
+            index = body.bullet_index
+            selected = next((item for item in bullets if item["index"] == index), None)
             new_text = (body.text or "").strip()
-            if not new_text:
-                raise HTTPException(400, "修改后通过需要写下改过的那一句")
-            old = ""
-            for bullet in bullets:
-                if bullet["index"] == index:
-                    old = bullet["text"]
-                    bullet["text"] = new_text
-            issues = check_copy(task["site"], payload.get("title") or "", bullets, True, extra_banned())
-            if issues:
-                raise HTTPException(400, "改完仍然过不了规则：" + issues[0]["suggest"])
-            run("update cards set payload=? where id=?", (dumps({**payload, "bullets": bullets}), card["id"]))
+            if not selected or not new_text or new_text == selected["text"]:
+                raise HTTPException(400, "请选择有效的卖点并填写修改后的内容")
+            old = selected["text"]
+            selected["text"] = new_text
+            selected["used_facts"] = []
+            payload["diff"] = {"target": f"bullet:{index}", "before": old, "after": new_text}
+            require_valid(task_id, payload)
+            run("update cards set status='superseded' where id=?", (card["id"],))
+            revised_card_id = nid("card")
+            run("""insert into cards(id,task_id,expert_id,type,status,payload,version,parent_card_id,created_at)
+                   values(?,?,?,'copy','ready',?,?,?,?)""",
+                (revised_card_id, task_id, card["expert_id"], dumps(payload), card["version"]+1, card["id"], now))
             diff = f"第 {index} 条：{old} → {new_text}"
+        else:
+            require_valid(task_id)
         result = "revise_pass" if body.action == "revise_pass" else "pass"
         run(
             "update tasks set status='approved', first_review_result=coalesce(first_review_result,?) where id=?",
             (result, task_id),
         )
         run(
-            "update cards set payload=? where task_id=? and type='human_review'",
+            "update cards set payload=? where task_id=? and type='human_review' and status='ready'",
             (dumps({"result": result, "diff": diff}), task_id),
         )
         run(
             "insert into cards(id, task_id, expert_id, type, status, payload, version, created_at) values (?,?,?,?,?,?,?,?)",
             (nid("card"), task_id, "review", "finalize", "ready", dumps({"locked": False, "exports": []}), 1, now),
         )
-        event(task_id, "review_action", {"action": result, "diff": diff})
+        decision = {"action": result, "diff": diff, "user": user["id"]}
+        if revised_card_id:
+            decision["card_id"] = revised_card_id
+        event(task_id, "review_action", decision)
     else:
         raise HTTPException(400, "审核只有通过、修改后通过、驳回")
     touch(task_id)
@@ -520,69 +618,77 @@ def review(task_id: str, body: ReviewIn, user=Depends(current_user)):
 
 
 @app.post("/v1/tasks/{task_id}/finalize")
+@transaction()
 def finalize(task_id: str, user=Depends(current_user)):
-    guard(user, STAFF)
-    task = one("select * from tasks where id=?", (task_id,))
-    if not task or task["status"] != "approved":
-        raise HTTPException(409, "审核通过之后才能定稿")
+    guard(user, OPS)
+    require_task(task_id, "approved")
+    require_valid(task_id)
     now = time.time()
     run("update tasks set status='finalized', finalized_at=? where id=?", (now, task_id))
     run(
-        "update cards set payload=? where task_id=? and type='finalize'",
+        "update cards set payload=? where task_id=? and type='finalize' and status='ready'",
         (dumps({"locked": True, "exports": []}), task_id),
     )
-    event(task_id, "content_finalize", {"active_seconds": active_seconds(task_id)})
+    event(task_id, "content_finalize", {"active_seconds": active_seconds(task_id), "user": user["id"]})
     touch(task_id)
     return view(task_id)
 
 
 @app.post("/v1/tasks/{task_id}/back")
+@transaction()
 def step_back(task_id: str, user=Depends(current_user)):
-    guard(user, STAFF)
-    task = one("select * from tasks where id=?", (task_id,))
-    if not task:
-        raise HTTPException(404, "找不到这套内容")
+    guard(user, OPS)
+    task = require_task(task_id, "in_review", "approved", "finalized", "exported")
     status = task["status"]
-    if status == "in_review":
-        run("update tasks set status='ready_to_edit' where id=?", (task_id,))
-        run("delete from cards where task_id=? and type='human_review'", (task_id,))
-        event(task_id, "review_withdraw", {})
-    elif status == "approved":
-        run("update tasks set status='ready_to_edit' where id=?", (task_id,))
-        run("delete from cards where task_id=? and type='finalize'", (task_id,))
-        event(task_id, "review_reopen", {})
-    elif status == "finalized":
-        run("update tasks set status='ready_to_edit', first_review_eligible=0, finalized_at=null where id=?", (task_id,))
-        run("delete from cards where task_id=? and type='finalize'", (task_id,))
-        event(task_id, "finalize_revoke", {})
-    elif status == "exported":
+    if status == "exported":
         run("update tasks set status='finalized' where id=?", (task_id,))
-        event(task_id, "export_reopen", {})
+        event(task_id, "export_reopen", {"user": user["id"]})
     else:
-        raise HTTPException(409, "这一步不能再退回")
+        run("""update tasks set status='ready_to_edit', finalized_at=null, submitted_by=null,
+               partial_at_submit=case when first_review_result is null then null else partial_at_submit end,
+               first_review_eligible=case when status='finalized' then 0 else first_review_eligible end
+               where id=?""", (task_id,))
+        run("""update cards set status='superseded' where task_id=?
+               and type in ('human_review','finalize') and status='ready'""", (task_id,))
+        action = {"in_review": "review_withdraw", "approved": "review_reopen", "finalized": "finalize_revoke"}
+        event(task_id, action[status], {"user": user["id"]})
     touch(task_id)
     return view(task_id)
 
 
 @app.post("/v1/tasks/{task_id}/finalize/revoke")
+@transaction()
 def revoke(task_id: str, user=Depends(current_user)):
-    guard(user, STAFF)
-    task = one("select * from tasks where id=?", (task_id,))
-    if not task or task["status"] != "finalized":
-        raise HTTPException(409, "只有未推送的定稿可以撤回")
-    run("update tasks set status='ready_to_edit', first_review_eligible=0, finalized_at=null where id=?", (task_id,))
-    run("delete from cards where task_id=? and type='finalize'", (task_id,))
-    event(task_id, "finalize_revoke", {})
-    touch(task_id)
-    return view(task_id)
+    guard(user, OPS)
+    require_task(task_id, "finalized")
+    return step_back(task_id, user)
+
+
+def _add_photos(wb: Workbook, task_id: str):
+    card = one("select payload from cards where task_id=? and type='image' and status='ready' order by version desc limit 1", (task_id,))
+    if not card:
+        return
+    photos = loads(card["payload"], {})
+    sheet = wb.create_sheet("定稿图片")
+    sheet.append(["白底主图", "场景图"])
+    sheet.row_dimensions[2].height = 244
+    for column, key in (("A", "hero"), ("B", "scene")):
+        sheet.column_dimensions[column].width = 48
+        source = _file_path(photos[key]["file_id"])
+        with Image.open(source) as im:
+            im.thumbnail((320, 320), Image.Resampling.LANCZOS)
+            thumbnail = BytesIO()
+            im.convert("RGB").save(thumbnail, "JPEG", quality=92)
+            thumbnail.seek(0)
+        sheet.add_image(WorkbookImage(thumbnail), f"{column}2")
 
 
 @app.post("/v1/tasks/{task_id}/export")
+@transaction()
 def export(task_id: str, body: ExportIn, user=Depends(current_user)):
-    guard(user, STAFF)
-    task = one("select * from tasks where id=?", (task_id,))
-    if not task or task["status"] not in ("finalized", "exported"):
-        raise HTTPException(409, "定稿之后才能导出或推送")
+    guard(user, OPS)
+    task = require_task(task_id, "finalized", "exported")
+    require_valid(task_id)
     copy = one("select * from cards where task_id=? and type='copy' and status='ready' order by created_at desc limit 1", (task_id,))
     payload = loads(copy["payload"], {}) if copy else {}
     bullets = payload.get("bullets") or []
@@ -591,16 +697,37 @@ def export(task_id: str, body: ExportIn, user=Depends(current_user)):
         wb = Workbook()
         ws = wb.active
         ws.title = "Listing"
-        ws.append(["sku", "site", "title", "bullet1", "bullet2", "bullet3", "bullet4", "bullet5", "template", "model_cost"])
+        ws.append(["sku", "site", "title", "bullet1", "bullet2", "bullet3", "bullet4", "bullet5", "template", "model_cost", "description"])
         row = [task["sku"], task["site"], payload.get("title", "")]
         for i in range(5):
             row.append(bullets[i]["text"] if i < len(bullets) else "")
-        row.extend([task["template_label"] or "", round(task["model_cost"] or 0, 2)])
+        row.extend([task["template_label"] or "", round(task["model_cost"] or 0, 2), payload.get("description", "")])
         ws.append(row)
+        facts = wb.create_sheet("商品依据")
+        facts.append(["字段", "采用值", "ERP", "规格书"])
+        for fact in q("select * from facts where task_id=?", (task_id,)):
+            facts.append([fact["label"], "本次不提及" if fact["forbid"] else fact["value"], fact["erp"], fact["spec"]])
+        for sheet in (ws, facts):
+            sheet.freeze_panes = "A2"
+            for column in sheet.columns:
+                sheet.column_dimensions[column[0].column_letter].width = min(55, max(16, max(len(str(c.value)) for c in column)))
+                for cell in column:
+                    cell.alignment = Alignment(vertical="center", wrap_text=True)
+                    if cell.data_type == "f":
+                        cell.data_type = "s"
+        ws.row_dimensions[2].height = 96
+        for row in range(2, facts.max_row + 1):
+            facts.row_dimensions[row].height = 32
+        _add_photos(wb, task_id)
+        for sheet in wb:
+            sheet.row_dimensions[1].height = 24
+            for header in sheet[1]:
+                header.font = Font(bold=True, color="FFFFFF")
+                header.fill = PatternFill("solid", fgColor="34634F")
         bio = BytesIO()
         wb.save(bio)
         bio.seek(0)
-        event(task_id, "content_export", {"channel": "xlsx"})
+        event(task_id, "content_export", {"channel": "xlsx", "user": user["id"]})
         run("update tasks set status='exported', exported_at=coalesce(exported_at,?) where id=?", (now, task_id))
         _mark_export(task_id, "xlsx", "")
         filename = f"listing-{task['sku'] or 'draft'}.xlsx"
@@ -611,11 +738,11 @@ def export(task_id: str, body: ExportIn, user=Depends(current_user)):
         )
     if body.channel == "erp":
         draft_id = "LX-" + task_id[-6:].upper()
-        event(task_id, "content_export", {"channel": "erp", "draft_id": draft_id})
+        event(task_id, "content_export", {"channel": "erp", "draft_id": draft_id, "simulated": True, "user": user["id"]})
         run("update tasks set status='exported', exported_at=coalesce(exported_at,?) where id=?", (now, task_id))
         _mark_export(task_id, "erp", draft_id)
         touch(task_id)
-        return {"ok": True, "draft_id": draft_id}
+        return {"ok": True, "draft_id": draft_id, "simulated": True}
     raise HTTPException(400, "只支持导出 Excel 或推送到 ERP")
 
 
@@ -639,16 +766,20 @@ def activity(task_id: str, user=Depends(current_user)):
     return {"ok": True, "active_seconds": active_seconds(task_id)}
 
 
-@app.get("/v1/files/{file_id}")
-def file(file_id: str):
+def _file_path(file_id: str) -> Path:
     row = one("select path from files where id=?", (file_id,))
     if not row:
         raise HTTPException(404, "没有这个文件")
     path = Path(row["path"]).resolve()
     root = (DATA / "files").resolve()
-    if root not in path.parents and path.parent != root:
+    if root not in path.parents or not path.is_file():
         raise HTTPException(404, "没有这个文件")
-    return FileResponse(path)
+    return path
+
+
+@app.get("/v1/files/{file_id}")
+def file(file_id: str):
+    return FileResponse(_file_path(file_id))
 
 
 @app.post("/v1/experts")
@@ -696,7 +827,7 @@ def test_provider(provider_id: str, body: ProviderIn, user=Depends(current_user)
         "update providers set tested=1, enabled=1, endpoint=?, secret_last4=? where id=?",
         (body.endpoint or row["endpoint"], last4, provider_id),
     )
-    return {"ok": True, "message": "连接通过。对话里的 Auto 可以改用这一档。"}
+    return {"ok": True, "message": "演示配置已记录，Auto 使用离线样稿。"}
 
 
 @app.post("/v1/members")
@@ -709,55 +840,65 @@ def add_member(body: MemberIn, user=Depends(current_user)):
     return {"members": q("select * from members")}
 
 
+@app.get("/v1/illustrations/charger-{name}.jpg")
+def charger_illustration(name: str):
+    if name not in charger_art.REFERENCES:
+        raise HTTPException(404, "没有这张示意图")
+    return Response(content=charger_art.thumbnail(name), media_type="image/jpeg")
+
+
 @app.get("/v1/report")
+@transaction()
 def report(user=Depends(current_user)):
-    rows = q("select * from tasks where cohort='pilot'")
-    n = len(rows) or 1
-    avg_min = sum(r["active_minutes"] or 0 for r in rows) / n
-    avg_cost = sum(r["model_cost"] or 0 for r in rows) / n
-    baseline_cost = 4.8
-    first = 0
-    for row in rows:
-        fake = dict(row)
-        if first_pass(fake):
-            first += 1
-    exported = sum(1 for r in rows if r["status"] == "exported")
-    reasons = {k: 0 for k, _ in REASONS}
-    for row in rows:
-        if row["reject_reason"]:
-            reasons[row["reject_reason"]] = reasons.get(row["reject_reason"], 0) + 1
-    top = max(reasons, key=lambda k: reasons[k]) if any(reasons.values()) else "fact_error"
-    advice = {
-        "fact_error": "驳回里事实错误最多。下一步修商品资料，并收紧 used_facts 比对。",
-        "tone": "驳回里品牌语气最多。下一步补客户层样例。",
-        "image_distortion": "驳回里图片失真最多。下一步只重跑背景，主体继续贴回。",
-        "site_rule": "驳回里站点规范最多。下一步补规则引擎，而不是加长 Prompt。",
-        "localization": "驳回里本地化最多。下一步补术语表，小语种继续走强模型档。",
-        "other": "先把「其他」里的说明拆回前五类。",
-    }[top]
-    return {
-        "sets": len(rows),
-        "avg_minutes": round(avg_min, 1),
-        "baseline_minutes": 90,
-        "first_pass_rate": round(first / n, 4),
-        "avg_model_cost": round(avg_cost, 2),
-        "baseline_model_cost": baseline_cost,
-        "model_cost_down": round((baseline_cost - avg_cost) / baseline_cost, 4),
-        "adoption": round(exported / n, 4),
-        "comprehensive_down": 0.30,
-        "delivery_down": 0.20,
-        "reasons": [{"id": k, "label": dict(REASONS)[k], "count": reasons.get(k, 0)} for k, _ in REASONS],
-        "advice": advice,
-        "quota": {"total": QUOTA_TOTAL, "used": quota_used()},
-        "members": q("select * from members"),
-        "note": "耗时、首轮可用、模型成本和采用率从试点 25 套任务算出。综合成本 −30% 和交付成本 −20% 是验收口径，含人力和服务费。本次演示新做的任务不计入这 25 套。",
-    }
+    return build_report(QUOTA_TOTAL)
 
 
 @app.post("/v1/demo/reset")
 def demo_reset(user=Depends(current_user)):
     reset()
+    enterprise.init()
     return {"ok": True}
+
+
+
+class EnterpriseCreate(BaseModel):
+    text: str = ""
+    store: str = "A店"
+    linked_task: str | None = None
+
+
+class EnterpriseAsk(BaseModel):
+    text: str
+
+
+@app.get("/v1/enterprise/route")
+def enterprise_route(text: str, user=Depends(current_user)):
+    return {"route": enterprise.classify(text)}
+
+
+@app.get("/v1/enterprise/conversations")
+def enterprise_list(user=Depends(current_user)):
+    return {"conversations": enterprise.list_conversations(user)}
+
+
+@app.post("/v1/enterprise/conversations")
+def enterprise_create(body: EnterpriseCreate, user=Depends(current_user)):
+    return enterprise.create(user, body.text, body.store, body.linked_task)
+
+
+@app.get("/v1/enterprise/conversations/{cid}")
+def enterprise_history(cid: str, user=Depends(current_user)):
+    return enterprise.history(cid, user)
+
+
+@app.post("/v1/enterprise/conversations/{cid}/messages")
+def enterprise_ask(cid: str, body: EnterpriseAsk, user=Depends(current_user)):
+    return enterprise.ask(cid, user, body.text)
+
+
+@app.get("/v1/enterprise/sources/{doc_id}/{version}/{section}")
+def enterprise_source(doc_id: str, version: str, section: str, user=Depends(current_user)):
+    return enterprise.citation(doc_id, version, section, user)
 
 
 @app.get("/{full_path:path}")

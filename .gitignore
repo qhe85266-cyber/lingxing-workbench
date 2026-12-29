@@ -3,8 +3,7 @@ dist/
 __pycache__/
 *.pyc
 .venv/
-api/data/app.db
-api/data/files/
+api/data/
 web/public/ref/
 .env
 .env.*

@@ -1,8 +1,12 @@
 import { createContext, useContext } from "react";
 import type { Boot } from "./api";
 
+export const DEFAULT_SKU = "CH-03-BK";
+export const CHARGER_FILES = ["CH-03-BK 规格书.pdf", "白底参考图.jpg"];
+
 export type Draft = {
   text: string;
+  enterpriseMode: boolean;
   sku: string | null;
   files: string[];
   taskType: "new_listing" | "localize";
@@ -31,6 +35,7 @@ export function useApp() {
 
 export const emptyDraft = (): Draft => ({
   text: "",
+  enterpriseMode: false,
   sku: null,
   files: [],
   taskType: "new_listing",

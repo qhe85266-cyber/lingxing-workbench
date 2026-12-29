@@ -2,13 +2,15 @@ import { useEffect, useState } from "react";
 import { api, setCurrentUser, type Boot } from "./api";
 import { CATALOG } from "./catalog";
 import { Chat } from "./chat";
+import { EnterpriseChat } from "./enterpriseChat";
 import { Face, NavIcon, RedPanda } from "./icons";
-import { Ctx, emptyDraft, type Draft } from "./context";
+import { Ctx, emptyDraft, CHARGER_FILES, DEFAULT_SKU, type Draft } from "./context";
 import { Home } from "./home";
 import { Connectors, Experts, Guide, Knowledge, Models, Report, Schedules, Skills, Team, Workbench } from "./other";
 
 export function App() {
   const [boot, setBoot] = useState<Boot | null>(null);
+  const [bootError, setBootError] = useState("");
   const [path, setPath] = useState(window.location.pathname);
   const [toastText, setToastText] = useState("");
   const [draft, setDraft] = useState<Draft>(emptyDraft());
@@ -16,16 +18,27 @@ export function App() {
   const [more, setMore] = useState(true);
   const [pins, setPins] = useState(true);
   const [chats, setChats] = useState(true);
+  const [enterpriseConvos, setEnterpriseConvos] = useState<{ id: string; title: string; linked_task: string | null }[]>([]);
   const [query, setQuery] = useState("");
   const [searchOn, setSearchOn] = useState(false);
 
   async function reload() {
     const next = await api.boot();
     setBoot(next);
+    try { setEnterpriseConvos((await api.enterpriseList()).conversations); } catch { setEnterpriseConvos([]); }
+  }
+
+  async function openWorkbench() {
+    setBootError("");
+    try {
+      await reload();
+    } catch (error) {
+      setBootError(error instanceof Error ? error.message : "后端没连上");
+    }
   }
 
   useEffect(() => {
-    reload().catch((error) => setToastText(error instanceof Error ? error.message : "后端没连上"));
+    void openWorkbench();
     const onPop = () => setPath(window.location.pathname);
     window.addEventListener("popstate", onPop);
     const onKey = (event: KeyboardEvent) => {
@@ -59,10 +72,16 @@ export function App() {
   }
 
   if (!boot) {
-    return <div className="page">正在打开领星商品内容工作台…如果一直停在这里，先确认 API 在 8000 端口。</div>;
+    return <div className="page">
+      {bootError ? <>
+        <p role="alert">打开工作台失败。{bootError}</p>
+        <button className="quiet" type="button" onClick={() => void openWorkbench()}>重试</button>
+      </> : <p role="status">正在打开领星工作台…</p>}
+    </div>;
   }
 
   const chatId = path.startsWith("/c/") ? path.slice(3) : "";
+  const enterpriseId = path.startsWith("/e/") ? path.slice(3) : "";
   const convos = boot.tasks.filter((task) => task.title.includes(query));
 
   return (
@@ -121,8 +140,8 @@ export function App() {
                     ...draft,
                     text: item.prompt,
                     experts: item.experts,
-                    sku: item.taskType === "localize" ? null : "VL-PB10K",
-                    files: item.taskType === "localize" ? [] : ["白底参考图.png"],
+                    sku: item.taskType === "localize" ? null : DEFAULT_SKU,
+                    files: item.taskType === "localize" ? [] : CHARGER_FILES,
                     taskType: item.taskType || "new_listing",
                     sourceId: item.taskType === "localize" ? boot.sources[0]?.id ?? null : null,
                     designMode: Boolean(item.design),
@@ -135,6 +154,11 @@ export function App() {
               </button>
             ))}
           <div className="side-scroll">
+            {!!enterpriseConvos.length && <div className="section-row"><span className="group-label">经营问答</span></div>}
+            {enterpriseConvos.filter(item => item.title.includes(query)).map(item => <button key={item.id} type="button"
+              className={enterpriseId === item.id ? "conv active" : "conv"} onClick={() => go(`/e/${item.id}`)}>
+              {item.linked_task ? "↳ " : ""}{item.title}
+            </button>)}
             <div className="section-row">
               <button type="button" className="group-label" onClick={() => setChats((v) => !v)}>对话记录 {convos.length ? convos.length : ""} <span className="chev">{chats ? "▾" : "▸"}</span></button>
               <button type="button" className="plus-mini" aria-label="新建对话" onClick={newChat}>+</button>
@@ -159,7 +183,8 @@ export function App() {
         <main className="main">
           {path === "/" && <Home />}
           {path === "/experts" && <Experts />}
-          {chatId && <Chat id={chatId} />}
+          {chatId && <Chat key={chatId} id={chatId} />}
+          {enterpriseId && <EnterpriseChat key={enterpriseId} id={enterpriseId} />}
           {path === "/models" && <Models />}
           {path === "/connectors" && <Connectors />}
           {path === "/knowledge" && <Knowledge />}
